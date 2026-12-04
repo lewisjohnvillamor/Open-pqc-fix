@@ -38,18 +38,26 @@ def nginx_run(nginx, *args):
     return result.stdout
 
 
+class CertificateError(RuntimeError):
+    """The listener answered, but its certificate did not verify for the name."""
+
+
 def loaded_files(nginx):
     parts = re.split(rb"(?m)^# configuration file (.+):$", nginx_run(nginx, "-T"))
     return [(Path(os.fsdecode(name)).resolve(), body) for name, body in zip(parts[1::2], parts[2::2])]
 
 
-def find_config(nginx):
+def read_loaded(nginx):
     if not nginx:
-        raise ValueError("Nginx is not on PATH. Run on the Nginx host or pass --snippet.")
+        raise ValueError("Nginx is not on PATH. Run on the Nginx host, or pass --snippet and --server-name.")
     try:
-        files = loaded_files(nginx)
+        return loaded_files(nginx)
     except RuntimeError:
-        raise ValueError("Could not read the loaded configuration with nginx -T. Run with sudo or pass --snippet.")
+        raise ValueError("Could not read the loaded configuration with nginx -T. "
+                         "Run with sudo, or pass --snippet and --server-name.")
+
+
+def find_config(files):
     found = list(dict.fromkeys(path for path, body in files if DIRECTIVE.search(body)))
     if not found:
         raise ValueError("No ssl_protocols directive is set. Add 'ssl_protocols TLSv1.2 TLSv1.3;' "
@@ -65,21 +73,98 @@ def active_snippet(nginx, path):
         raise ValueError("The file is absent from the configuration loaded by nginx -T")
 
 
-def preflight(context, address, port, name, legacy_only):
-    """Check the listener and its certificate before any change is written."""
-    try:
-        with socket.create_connection((address, port), timeout=2) as connection:
-            with context.wrap_socket(connection, server_hostname=name):
-                return
-    except ssl.SSLCertVerificationError as exc:
-        raise RuntimeError(f"Certificate check failed ({exc.verify_message}). "
-                           "Check --server-name, and pass --ca-file for a private CA.")
-    except ssl.SSLError as exc:
-        # A listener limited to TLS 1.1 or older rejects a modern client. The
-        # strict check then runs after the reload, with rollback on failure.
-        if not legacy_only:
-            raise RuntimeError(f"TLS handshake with the listener failed ({exc.reason or exc})")
-        print("The listener accepts only retired TLS versions. Its certificate is checked after the reload.", flush=True)
+TOKEN = re.compile(r"""\s+|\#[^\n]*|([;{}])|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|((?:[^\s;{}"'\\]|\\.)+)""", re.S)
+
+
+def parse(text):
+    """Parse Nginx configuration text into [name, arguments, children or None] entries."""
+    root, stack, words = [], [], []
+    for match in TOKEN.finditer(text):
+        mark = match[1]
+        if mark is None:
+            word = next((group for group in match.groups()[1:] if group is not None), None)
+            if word is not None:
+                words.append(word)
+        elif mark == "}":
+            words = []
+            if stack:
+                stack.pop()
+        elif words:
+            entry = [words[0], words[1:], [] if mark == "{" else None]
+            (stack[-1][2] if stack else root).append(entry)
+            if mark == "{":
+                stack.append(entry)
+            words = []
+    return root
+
+
+def server_blocks(entries):
+    for name, _, children in entries:
+        if children is not None:
+            if name == "server":
+                yield children
+            yield from server_blocks(children)
+
+
+def listen_address(value):
+    """Return the local (address, port) to connect to for a listen value."""
+    if value.startswith("unix:"):
+        return None
+    if value.isdigit():
+        return "127.0.0.1", int(value)
+    host, _, port = value.rpartition(":") if re.search(r":\d+$", value) else (value, "", "443")
+    host = host.strip("[]")
+    if host in {"*", "0.0.0.0", ""}:
+        host = "127.0.0.1"
+    elif host == "::":
+        host = "::1"
+    return (host, int(port)) if 1 <= int(port) <= 65535 else None
+
+
+def listeners(files, path):
+    """Find the TLS listeners governed by the ssl_protocols directive in path."""
+    def directives(block, name):
+        return [arguments for entry, arguments, _ in block if entry == name]
+
+    def decode(body):
+        return body.decode("utf-8", errors="replace")
+
+    chosen = next(body for name, body in files if name == path)
+    own = [block for block in server_blocks(parse(decode(chosen))) if directives(block, "ssl_protocols")]
+    found = []
+    for name, body in files:
+        for block in own if own else server_blocks(parse(decode(body))):
+            if not own and directives(block, "ssl_protocols"):
+                continue  # this server sets its own policy in another place
+            legacy_ssl = ["on"] in directives(block, "ssl")
+            targets = [listen_address(arguments[0]) for arguments in directives(block, "listen")
+                       if arguments and (legacy_ssl or "ssl" in arguments[1:])]
+            targets = sorted((target for target in targets if target), key=lambda target: ":" in target[0])
+            names = [word for arguments in directives(block, "server_name") for word in arguments
+                     if word and word != "_" and not re.search(r"[*~$]", word)]
+            if targets and names and (targets[0], names) not in found:
+                found.append((targets[0], names))
+        if own:
+            break
+    if not found:
+        raise ValueError("No TLS server block with a plain server_name was found. Pass --server-name.")
+    return found
+
+
+def handshake(context, address, port, name, version=None):
+    context.minimum_version = version or ssl.TLSVersion.TLSv1_2
+    context.maximum_version = version or ssl.TLSVersion.MAXIMUM_SUPPORTED
+    with socket.create_connection((address, port), timeout=2) as connection:
+        try:
+            with context.wrap_socket(connection, server_hostname=name) as tls:
+                if version and tls.version() != version.name.replace("_", "."):
+                    raise RuntimeError(f"Unexpected protocol: {tls.version()}")
+        except ssl.SSLCertVerificationError as exc:
+            raise CertificateError(f"certificate check failed for {name} ({exc.verify_message})")
+        except ssl.SSLError as exc:
+            label = version.name.replace("TLSv", "TLS ").replace("_", ".") if version else "TLS 1.2 or later"
+            raise RuntimeError(f"{name} on port {port} did not negotiate {label} ({exc.reason or exc}). Another "
+                               "ssl_protocols directive or the server's TLS library may limit this listener.")
 
 
 def atomic_write(path, content, metadata_source):
@@ -92,24 +177,6 @@ def atomic_write(path, content, metadata_source):
         with staged.open("rb") as stream:
             os.fsync(stream.fileno())
         os.replace(staged, path)
-
-
-def verify(context, address, port, name, versions):
-    for version in versions:
-        context.minimum_version = version
-        context.maximum_version = version
-        with socket.create_connection((address, port), timeout=2) as connection:
-            label = version.name.replace("TLSv", "TLS ").replace("_", ".")
-            try:
-                with context.wrap_socket(connection, server_hostname=name) as tls:
-                    if tls.version() != version.name.replace("_", "."):
-                        raise RuntimeError(f"Unexpected protocol: {tls.version()}")
-            except ssl.SSLCertVerificationError as exc:
-                raise RuntimeError(f"Certificate check failed ({exc.verify_message}). "
-                                   "Check --server-name, and pass --ca-file for a private CA.")
-            except ssl.SSLError as exc:
-                raise RuntimeError(f"The listener did not negotiate {label} ({exc.reason or exc}). Another "
-                                   "ssl_protocols directive or the server's TLS library may limit this listener.")
 
 
 def apply_change(nginx, path, before, after, verify_endpoint):
@@ -157,16 +224,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snippet", "--config", type=Path, dest="snippet",
                         help="Nginx file that sets ssl_protocols (default: found with nginx -T)")
-    parser.add_argument("--server-name", required=True, help="certificate name for the local TLS listener")
-    parser.add_argument("--port", type=int, default=443)
-    parser.add_argument("--address", default="127.0.0.1", help="loopback IP of the Nginx listener")
+    parser.add_argument("--server-name", help="certificate name to verify (default: every TLS server block found)")
+    parser.add_argument("--port", type=int, default=443, help="listener port, used with --server-name")
+    parser.add_argument("--address", default="127.0.0.1", help="loopback IP of the listener, used with --server-name")
     parser.add_argument("--ca-file", help="PEM trust bundle for an internal certificate")
     parser.add_argument("--apply", action="store_true", help="write, reload, verify, and roll back on failure")
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, interrupted)
     try:
         nginx = shutil.which("nginx")
-        path = args.snippet.resolve(strict=True) if args.snippet else find_config(nginx)
+        files = None if args.snippet and args.server_name else read_loaded(nginx)
+        path = args.snippet.resolve(strict=True) if args.snippet else find_config(files)
         if not path.is_file() or path.stat().st_nlink != 1:
             raise ValueError("Use a regular configuration file without hard links")
         if not ipaddress.ip_address(args.address).is_loopback or not 1 <= args.port <= 65535:
@@ -177,6 +245,14 @@ def main():
             raise ValueError("The file exceeds 64 KiB")
         after, current, target = updated_config(before)
         print(f"{path}: {current.decode()} → {target.decode()}", flush=True)
+        if args.server_name:
+            servers = [((args.address, args.port), [args.server_name])]
+        elif not any(name == path for name, _ in files):
+            raise ValueError("The file is absent from the configuration loaded by nginx -T")
+        else:
+            servers = listeners(files, path)
+        for (address, port), names in servers:
+            print(f"Listener: {names[0]} at {address} port {port}", flush=True)
         if not args.apply:
             return
         if os.geteuid() != 0:
@@ -190,23 +266,64 @@ def main():
         with os.fdopen(fd, "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if path.read_bytes() != before:
-                raise ValueError("The snippet changed during preview. Run again.")
+                raise ValueError("The file changed during preview. Run again.")
             active_snippet(nginx, path)
             context = ssl.create_default_context(cafile=args.ca_file)
-            preflight(context, args.address, args.port, args.server_name,
-                      not {b"TLSv1.2", b"TLSv1.3"} & set(current.split()))
             versions = [ssl.TLSVersion.TLSv1_3]
             if b"TLSv1.2" in target.split():
                 versions.append(ssl.TLSVersion.TLSv1_2)
+            hint = "Check --server-name, and pass --ca-file for a private CA."
+
+            def check(version_list, skip):
+                """Verify one certificate name per server block.
+
+                skip names the failures that set a block aside instead of stopping
+                the run: CertificateError alone, or every connection failure.
+                """
+                passed, skipped = [], []
+                for (address, port), names in servers:
+                    problem = None
+                    for name in names:
+                        try:
+                            for version in version_list:
+                                handshake(context, address, port, name, version)
+                            passed.append(((address, port), [name]))
+                            problem = None
+                            break
+                        except skip as exc:
+                            problem = exc
+                            if not isinstance(exc, CertificateError):
+                                break
+                    if problem:
+                        skipped.append(str(problem))
+                if not passed:
+                    raise CertificateError(f"No listener could be verified: {skipped[0]}. {hint}")
+                return passed, skipped
+
+            # A listener limited to TLS 1.1 or older rejects a modern client, so its
+            # certificate is checked after the reload, with rollback on failure.
+            legacy_only = not {b"TLSv1.2", b"TLSv1.3"} & set(current.split())
+            skipped = []
+            if legacy_only:
+                print("The listeners accept only retired TLS versions. Certificates are checked after the reload.", flush=True)
+            else:
+                servers, skipped = check([None], (OSError, RuntimeError))
+            verified = []
 
             def verify_endpoint():
-                verify(context, args.address, args.port, args.server_name, versions)
+                verified[:] = check(versions, CertificateError if legacy_only else ())
 
             if before == after:
                 verify_endpoint()
             else:
                 apply_change(nginx, path, before, after, verify_endpoint)
-            print("Verified configured TLS versions on the local listener.")
+            servers, late = verified
+            for problem in skipped + late:
+                print(f"Skipped: {problem}", flush=True)
+            labels = " and ".join(version.name.replace("TLSv", "TLS ").replace("_", ".") for version in versions)
+            print(f"Verified {labels} on {len(servers)} listener(s).")
+            print("Next: hybrid post-quantum key exchange needs OpenSSL 3.5 or newer behind Nginx. "
+                  "Run pqc-ready.py against this endpoint for the recommendation.")
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
         parser.exit(1, f"TLS upgrade stopped: {exc or 'interrupted'}\n")
 

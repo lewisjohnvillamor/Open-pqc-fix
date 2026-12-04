@@ -78,11 +78,21 @@ def host_inventory(openssl, timeout):
                 version = result.stdout.strip().splitlines()[0][:250]
         except (OSError, subprocess.TimeoutExpired):
             pass
+    nginx_library = "Nginx not found on PATH"
+    nginx = shutil.which("nginx")
+    if nginx:
+        nginx_library = "Unavailable"
+        try:
+            lines = [line.strip() for line in command([nginx, "-V"], timeout).stdout.splitlines()]
+            nginx_library = next((line[len("built with "):][:250] for line in lines if line.startswith("built with ")), nginx_library)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     return {
         "System": f"{platform.system()} {platform.release()} ({platform.machine()})",
         "Python": platform.python_version(),
         "Python TLS library": ssl.OPENSSL_VERSION,
         "OpenSSL CLI": version,
+        "Nginx TLS library": nginx_library,
         "Python TLS 1.3 capability": ssl.HAS_TLSv1_3,
     }
 
@@ -219,10 +229,45 @@ def actions(report):
     if any(item["tls_1_3"]["status"] != "verified" for item in report["endpoints"]):
         items.append("Resolve endpoint verification or connectivity gaps and confirm TLS 1.3 at the TLS terminator.")
     if any(not item["hybrid"].startswith("Verified ") for item in report["endpoints"]):
-        items.append(f"Repeat inconclusive hybrid tests with a client supporting {GROUP}. Trace any proxy-to-origin TLS hops separately.")
+        items.append(f"Follow the hybrid key exchange recommendation below to enable and verify {GROUP}. Trace any proxy-to-origin TLS hops separately.")
     categories = {signal["category"] for repo in report["repositories"] for signal in repo["signals"]}
     items.extend(action for category, _, action in RULES if category in categories)
     return items
+
+
+def hybrid_recommendation(report):
+    """Describe how to reach hybrid post-quantum key exchange from the observed state."""
+    endpoints = report["endpoints"]
+    done = [f"{item['host']}:{item['port']}" for item in endpoints if item["hybrid"].startswith("Verified ")]
+    pending = [f"{item['host']}:{item['port']}" for item in endpoints if not item["hybrid"].startswith("Verified ")]
+    if endpoints and not pending:
+        return {"status": f"Verified {GROUP} on every supplied endpoint.", "endpoints_verified": done, "endpoints_pending": [],
+                "steps": ["Keep the TLS library and group configuration under change control so that upgrades preserve hybrid key exchange.",
+                          "Plan certificate signature migration separately. Hybrid key exchange protects session keys only."]}
+    library = report["host"]["Nginx TLS library"]
+    number = re.search(r"OpenSSL (\d+)\.(\d+)", library)
+    if number and (int(number[1]), int(number[2])) >= (3, 5):
+        first = f"This host's Nginx uses {library}, which supports {GROUP}. No library upgrade is needed here."
+    elif number:
+        first = (f"This host's Nginx uses {library}. Move Nginx to a build linked against OpenSSL 3.5 or newer, "
+                 "for example by upgrading to an operating system release that ships it. Test the upgrade on a staging host first.")
+    else:
+        first = (f"Confirm that the TLS terminator uses a library with {GROUP} support, such as OpenSSL 3.5 or newer. "
+                 "Run this scan on the terminator host to record the Nginx TLS library.")
+    return {
+        "status": ("Hybrid key exchange was not verified on: " + ", ".join(pending) + "." if pending
+                   else "No endpoint was supplied, so hybrid key exchange is untested."),
+        "endpoints_verified": done,
+        "endpoints_pending": pending,
+        "steps": [
+            "Hybrid key exchange protects recorded traffic from later decryption by a quantum computer. Start with endpoints that carry data with a long confidentiality lifetime.",
+            "Enable TLS 1.3 first. Hybrid groups are negotiated only in TLS 1.3. On Nginx, pqc-nginx-apply.py --apply sets that policy.",
+            first,
+            f"On Nginx, offer the hybrid group first and keep classical groups for older clients: ssl_ecdh_curve {GROUP}:X25519:prime256v1;",
+            "For a managed load balancer or CDN in front of the server, hybrid support is set by the provider. Check its TLS policy options.",
+            f"Run this scan again from a client with OpenSSL 3.5 or newer and confirm the result reads Verified {GROUP}.",
+        ],
+    }
 
 
 def render_html(report):
@@ -243,6 +288,9 @@ table{width:100%;border-collapse:collapse;text-align:left} th,td{padding:.55rem;
 </style><main><h1>Post-quantum readiness</h1>""", f"<p>Generated {esc(report['generated_at'])}</p>"]
     out.append("<section><h2>Migration actions</h2><ol>")
     out.extend(f"<li>{esc(action)}</li>" for action in report["actions"])
+    out.append("</ol></section>")
+    out.append(f"<section><h2>Hybrid post-quantum key exchange</h2><p>{esc(report['hybrid_recommendation']['status'])}</p><ol>")
+    out.extend(f"<li>{esc(step)}</li>" for step in report["hybrid_recommendation"]["steps"])
     out.append("</ol></section>")
     out.append("<section><h2>Sensitive data inventory</h2>")
     if report["assets"]:
@@ -320,6 +368,7 @@ def main():
         ],
     }
     report["actions"] = actions(report)
+    report["hybrid_recommendation"] = hybrid_recommendation(report)
     try:
         if args.output:
             output = args.output.resolve()

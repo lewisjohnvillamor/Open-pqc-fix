@@ -30,33 +30,43 @@ Run the host inventory inside each container or environment whose runtime you wa
 
 ## Apply a TLS upgrade on Nginx
 
-On Linux, the companion script updates the `ssl_protocols` directive in your Nginx configuration with one command. Run it on the Nginx host where the default `nginx -T` and `nginx -s reload` commands target the intended instance. Use the hostname on the listener’s certificate, even though the verification connection goes directly to loopback.
-
-Apply, reload, and verify:
+On Linux, one command updates the `ssl_protocols` directive in your Nginx configuration, reloads Nginx, and verifies the result. Run it as root on the Nginx host, such as a cloud virtual server:
 
 ```bash
-sudo python3 pqc-nginx-apply.py --server-name app.example.com --apply
+curl -fsSL https://raw.githubusercontent.com/lewisjohnvillamor/Open-pqc-fix/main/install.sh | sudo sh
 ```
 
-Omit `--apply` to preview the change without writing:
+The installer saves both scripts to `/usr/local/lib/pqc-ready` and runs the updater. It requires `python3`, `nginx`, and `curl`. To see the planned change without writing, add `--preview`:
 
 ```bash
-sudo python3 pqc-nginx-apply.py --server-name app.example.com
+curl -fsSL https://raw.githubusercontent.com/lewisjohnvillamor/Open-pqc-fix/main/install.sh | sudo sh -s -- --preview
 ```
 
-The updater finds the file that sets `ssl_protocols` in the configuration Nginx has loaded, such as `/etc/nginx/nginx.conf` on a stock install. It edits that one directive and leaves the rest of the file unchanged. If several loaded files set `ssl_protocols`, the updater lists them. Pass the one that governs your listener with `--snippet`:
+If the scripts are already on the server, run the updater directly:
 
 ```bash
-sudo python3 pqc-nginx-apply.py --snippet /etc/nginx/snippets/tls-protocols.conf --server-name app.example.com --apply
+sudo python3 pqc-nginx-apply.py --apply
 ```
 
-The file must contain exactly one `ssl_protocols` directive, written on its own line. If no loaded file sets the directive, add `ssl_protocols TLSv1.2 TLSv1.3;` to the `http` block and run the command again.
+Omit `--apply` to preview. Options after `sh -s --` in the installer command are passed to the updater.
 
-The updater enables TLS 1.2 and TLS 1.3, removes older protocol versions, and preserves a TLS 1.3-only policy if one is already configured. Confirm that clients sharing the listener can use TLS 1.2 or later before applying. Supply `--port` for a nonstandard listener, `--address ::1` for IPv6 loopback, or `--ca-file internal-ca.pem` for a private CA.
+The updater reads the configuration that the default `nginx -T` command loads. It finds the file that sets `ssl_protocols`, such as `/etc/nginx/nginx.conf` on a stock install, and edits that one directive. The rest of the file stays unchanged. It also finds each TLS server block and verifies it over a local connection, using the first `server_name` that matches the block’s certificate. A server block whose certificate does not verify is reported as skipped. At least one must verify for the change to stay in place.
+
+Use these options when the defaults do not fit:
+
+| Situation | Option |
+| --- | --- |
+| Several loaded files set `ssl_protocols` | `--snippet PATH` selects the file for your listener. The updater lists the candidates. |
+| Server names use only wildcards or patterns | `--server-name app.example.com` names the certificate to verify. Add `--port` or `--address ::1` for a nonstandard listener. |
+| Certificates come from a private CA | `--ca-file internal-ca.pem` |
+
+The file must contain exactly one `ssl_protocols` directive, written on its own line. If no loaded file sets the directive, add `ssl_protocols TLSv1.2 TLSv1.3;` to the `http` block and run the command again. A server block that sets its own `ssl_protocols` keeps its policy until you select its file with `--snippet`.
+
+The updater enables TLS 1.2 and TLS 1.3, removes older protocol versions, and preserves a TLS 1.3-only policy if one is already configured. Confirm that clients sharing the listener can use TLS 1.2 or later before applying.
 
 The updater checks that Nginx loads the file and verifies the listener’s certificate before writing. It saves a private backup under `/var/tmp`, checks the edited configuration with `nginx -t`, reloads, and verifies the expected TLS versions. If validation, reload, or verification fails, it attempts to restore the backup and reload the original configuration as needed. A listener limited to TLS 1.1 or older cannot complete the certificate check before the change, so the updater runs that check after the reload and restores the original file if it fails. Use the printed backup path if an interruption or service failure requires manual recovery. Run changes outside concurrent configuration deployments.
 
-This updater applies a TLS protocol policy. Hybrid post-quantum key exchange depends on the TLS terminator and its crypto library. Use the audit command to verify hybrid negotiation after changes to those components. Managed CDNs, load balancers, and other server stacks require their own update paths.
+This updater applies a TLS protocol policy. Hybrid post-quantum key exchange depends on the TLS terminator and its crypto library, so the updater leaves it unchanged. The report from `pqc-ready.py` includes a hybrid key exchange recommendation with the steps for your host. Managed CDNs, load balancers, and other server stacks require their own update paths.
 
 ## Track long-lived sensitive data
 
@@ -89,6 +99,7 @@ Only `name` is required. Use a nonnegative integer for `confidentiality_years`, 
 | Hybrid **inconclusive** | The scanner did not observe verified hybrid negotiation. Check connectivity, certificate trust, client capabilities, and the configuration of the TLS terminator. |
 | Hybrid **skipped** | The OpenSSL executable or a required group or option was unavailable. Repeat from a client that supports the probe. |
 | **Certificate verification failed** | Check the hostname, certificate validity and chain, and the trust store. Supply a PEM CA bundle with `--ca-file` when the endpoint uses a private CA. |
+| **Hybrid post-quantum key exchange** section | Steps to enable and verify `X25519MLKEM768`, based on the endpoint results and the TLS library that Nginx on the scanned host uses. The JSON report holds the same content under `hybrid_recommendation`. |
 | **Repository signal** | A pattern matched a file. Check the referenced line and trace the dependency or configuration to the deployed application. |
 
 Source scanning covers common source files, configuration formats, and dependency manifests. It reports the first match per category in each file and skips files over 1 MiB, symlinked source files, and common generated or vendored directories. Comments and inactive code can match. The host inventory reports the Python TLS library and the OpenSSL executable it finds, while services on the same machine may use different runtimes.
