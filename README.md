@@ -30,23 +30,31 @@ Run the host inventory inside each container or environment whose runtime you wa
 
 ## Apply a TLS upgrade on Nginx
 
-On Linux, the companion script can update an existing Nginx include that contains only a single `ssl_protocols` directive, comments, and blank lines. Use the include that governs your listener, commonly in the `http` or default server context. Run on the Nginx host where the default `nginx -T` and `nginx -s reload` commands target the intended instance. Use the hostname on that listener’s certificate, even though the verification connection goes directly to loopback.
+On Linux, the companion script updates the `ssl_protocols` directive in your Nginx configuration with one command. Run it on the Nginx host where the default `nginx -T` and `nginx -s reload` commands target the intended instance. Use the hostname on the listener’s certificate, even though the verification connection goes directly to loopback.
 
-Preview the change:
+Apply, reload, and verify:
 
 ```bash
-python3 pqc-nginx-apply.py --snippet /etc/nginx/snippets/tls-protocols.conf --server-name app.example.com
+sudo python3 pqc-nginx-apply.py --server-name app.example.com --apply
 ```
 
-Apply, reload, and verify with one command:
+Omit `--apply` to preview the change without writing:
+
+```bash
+sudo python3 pqc-nginx-apply.py --server-name app.example.com
+```
+
+The updater finds the file that sets `ssl_protocols` in the configuration Nginx has loaded, such as `/etc/nginx/nginx.conf` on a stock install. It edits that one directive and leaves the rest of the file unchanged. If several loaded files set `ssl_protocols`, the updater lists them. Pass the one that governs your listener with `--snippet`:
 
 ```bash
 sudo python3 pqc-nginx-apply.py --snippet /etc/nginx/snippets/tls-protocols.conf --server-name app.example.com --apply
 ```
 
+The file must contain exactly one `ssl_protocols` directive, written on its own line. If no loaded file sets the directive, add `ssl_protocols TLSv1.2 TLSv1.3;` to the `http` block and run the command again.
+
 The updater enables TLS 1.2 and TLS 1.3, removes older protocol versions, and preserves a TLS 1.3-only policy if one is already configured. Confirm that clients sharing the listener can use TLS 1.2 or later before applying. Supply `--port` for a nonstandard listener, `--address ::1` for IPv6 loopback, or `--ca-file internal-ca.pem` for a private CA.
 
-The updater checks that Nginx loads the snippet and verifies the listener’s certificate before writing. It saves a private backup under `/var/tmp`, checks the edited configuration with `nginx -t`, reloads, and verifies the expected TLS versions. If validation, reload, or verification fails, it attempts to restore the backup and reload the original configuration as needed. Use the printed backup path if an interruption or service failure requires manual recovery. Run changes outside concurrent configuration deployments.
+The updater checks that Nginx loads the file and verifies the listener’s certificate before writing. It saves a private backup under `/var/tmp`, checks the edited configuration with `nginx -t`, reloads, and verifies the expected TLS versions. If validation, reload, or verification fails, it attempts to restore the backup and reload the original configuration as needed. A listener limited to TLS 1.1 or older cannot complete the certificate check before the change, so the updater runs that check after the reload and restores the original file if it fails. Use the printed backup path if an interruption or service failure requires manual recovery. Run changes outside concurrent configuration deployments.
 
 This updater applies a TLS protocol policy. Hybrid post-quantum key exchange depends on the TLS terminator and its crypto library. Use the audit command to verify hybrid negotiation after changes to those components. Managed CDNs, load balancers, and other server stacks require their own update paths.
 
